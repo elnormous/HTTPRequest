@@ -1223,12 +1223,7 @@ namespace http
                     if (!parsingBody)
                         throw ResponseError{"Connection closed before complete response headers"};
 
-                    // HEAD, 204 and 304 responses do not have a message body.
-                    // Preserve their behavior when the peer closes the connection.
-                    if (method == "HEAD" ||
-                        response.status.code == Status::NoContent ||
-                        response.status.code == Status::NotModified)
-                        return response;
+                    // Only final responses that may contain a body reach this point.
 
                     // A completed chunked response returns after its final chunk.
                     if (chunkedResponse)
@@ -1242,15 +1237,13 @@ namespace http
                 }
 
                 responseData.insert(responseData.end(), tempBuffer.begin(), tempBuffer.begin() + size);
-
-                if (!parsingBody)
+                while (!parsingBody)
                 {
                     // RFC 7230, 3. Message Format
                     // Empty line indicates the end of the header section (RFC 7230, 2.1. Client/Server Messaging)
                     const auto endIterator = std::search(responseData.cbegin(), responseData.cend(),
                                                          headerEnd.cbegin(), headerEnd.cend());
-                    if (endIterator == responseData.cend()) continue; // wait for the remaining headers
-
+                    if (endIterator == responseData.cend()) break; // wait for the remaining headers
                     const auto headerBeginIterator = responseData.cbegin();
                     const auto headerEndIterator = endIterator + 2;
 
@@ -1258,8 +1251,19 @@ namespace http
                     auto i = statusLineResult.first;
 
                     response.status = std::move(statusLineResult.second);
+                    response.headerFields.clear();
 
-                    for (;;)
+                    // RFC 9112, 6.3. Message Body Length
+                    const auto statusCode = response.status.code;
+                    const bool informational = statusCode >= 100 && statusCode < 200;
+                    const bool connectTunnel = method == "CONNECT" && statusCode >= 200 && statusCode < 300;
+                    const bool bodyless = informational ||
+                        method == "HEAD" ||
+                        statusCode == Status::NoContent ||
+                        statusCode == Status::NotModified;
+                    const bool mayHaveBody = !bodyless && !connectTunnel;
+
+                    while (i != headerEndIterator)
                     {
                         auto headerFieldResult = parseHeaderField(i, headerEndIterator);
                         i = headerFieldResult.first;
@@ -1267,7 +1271,7 @@ namespace http
                         auto fieldName = std::move(headerFieldResult.second.first);
                         auto fieldValue = std::move(headerFieldResult.second.second);
 
-                        if (fieldName == "transfer-encoding")
+                        if (mayHaveBody && fieldName == "transfer-encoding")
                         {
                             // RFC 7230, 3.3.1. Transfer-Encoding
                             if (fieldValue == "chunked")
@@ -1275,7 +1279,7 @@ namespace http
                             else
                                 throw ResponseError{"Unsupported transfer encoding: " + fieldValue};
                         }
-                        else if (fieldName == "content-length")
+                        else if (mayHaveBody && fieldName == "content-length")
                         {
                             // RFC 7230, 3.3.2. Content-Length
                             contentLength = stringToUint<std::size_t>(fieldValue.cbegin(), fieldValue.cend());
@@ -1285,11 +1289,23 @@ namespace http
 
                         response.headerFields.push_back({std::move(fieldName), std::move(fieldValue)});
 
-                        if (i == headerEndIterator)
-                            break;
                     }
 
                     responseData.erase(responseData.cbegin(), headerEndIterator + 2);
+
+                    if (statusCode == Status::SwitchingProtocol)
+                        throw ResponseError{"HTTP protocol upgrades are not supported"};
+
+                    // An informational response has no body. Read the next response,
+                    // retaining any bytes already received from the same connection.
+                    if (informational)
+                        continue;
+
+                    if (connectTunnel)
+                        throw ResponseError{"HTTP CONNECT tunnels are not supported"};
+
+                    if (bodyless)
+                        return response;
                     parsingBody = true;
                 }
 
