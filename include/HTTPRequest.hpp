@@ -174,6 +174,7 @@ namespace http
 
     struct ResponseLimits final
     {
+        // A limit of zero disables the corresponding size check.
         // Total size of the informational and final response header sections.
         std::size_t maxHeaderSize = 64U * 1024U;
         // Maximum number of bytes in the decoded response body.
@@ -1279,7 +1280,7 @@ namespace http
                         headerEnd.cbegin(), headerEnd.cend());
                     if (endIterator == responseData.cend())
                     {
-                        if (responseData.size() >= remainingHeaderSize)
+                        if (responseLimits.maxHeaderSize != 0 && responseData.size() >= remainingHeaderSize)
                             throw ResponseError{"Response headers exceed size limit"};
 
                         // Only the last three bytes can start a delimiter split across receives.
@@ -1288,12 +1289,15 @@ namespace http
                         break; // wait for the remaining headers
                     }
 
-                    const auto headerSize = static_cast<std::size_t>(endIterator - responseData.cbegin()) +
-                        headerEnd.size();
-                    if (headerSize > remainingHeaderSize)
-                        throw ResponseError{"Response headers exceed size limit"};
+                    if (responseLimits.maxHeaderSize != 0)
+                    {
+                        const auto headerSize = static_cast<std::size_t>(endIterator - responseData.cbegin()) +
+                            headerEnd.size();
+                        if (headerSize > remainingHeaderSize)
+                            throw ResponseError{"Response headers exceed size limit"};
 
-                    remainingHeaderSize -= headerSize;
+                        remainingHeaderSize -= headerSize;
+                    }
                     headerSearchOffset = 0U;
                     const auto headerBeginIterator = responseData.cbegin();
                     const auto headerEndIterator = endIterator + 2;
@@ -1357,7 +1361,8 @@ namespace http
                     if (bodyless)
                         return response;
 
-                    if (!chunkedResponse && contentLengthReceived && contentLength > responseLimits.maxBodySize)
+                    if (responseLimits.maxBodySize != 0 && !chunkedResponse && contentLengthReceived &&
+                        contentLength > responseLimits.maxBodySize)
                         throw ResponseError{"Response body exceeds size limit"};
 
                     parsingBody = true;
@@ -1402,7 +1407,8 @@ namespace http
 
                                 if (i == responseData.end())
                                 {
-                                    if (responseData.size() >= responseLimits.maxChunkSizeLineSize)
+                                    if (responseLimits.maxChunkSizeLineSize != 0 &&
+                                        responseData.size() >= responseLimits.maxChunkSizeLineSize)
                                         throw ResponseError{"Chunk-size line exceeds size limit"};
 
                                     // Keep the last byte in the search range in case CRLF is split.
@@ -1412,12 +1418,14 @@ namespace http
 
                                 const auto chunkSizeLineSize = static_cast<std::size_t>(i - responseData.begin()) +
                                     crlf.size();
-                                if (chunkSizeLineSize > responseLimits.maxChunkSizeLineSize)
+                                if (responseLimits.maxChunkSizeLineSize != 0 &&
+                                    chunkSizeLineSize > responseLimits.maxChunkSizeLineSize)
                                     throw ResponseError{"Chunk-size line exceeds size limit"};
 
                                 chunkSizeSearchOffset = 0U;
                                 expectedChunkSize = detail::hexStringToUint<std::size_t>(responseData.begin(), i);
-                                if (expectedChunkSize > responseLimits.maxBodySize - response.body.size())
+                                if (responseLimits.maxBodySize != 0 &&
+                                    expectedChunkSize > responseLimits.maxBodySize - response.body.size())
                                     throw ResponseError{"Response body exceeds size limit"};
 
                                 responseData.erase(responseData.begin(), i + 2);
@@ -1429,7 +1437,8 @@ namespace http
                     }
                     else
                     {
-                        if (responseData.size() > responseLimits.maxBodySize - response.body.size())
+                        if (responseLimits.maxBodySize != 0 &&
+                            responseData.size() > responseLimits.maxBodySize - response.body.size())
                             throw ResponseError{"Response body exceeds size limit"};
 
                         response.body.insert(response.body.end(), responseData.begin(), responseData.end());
