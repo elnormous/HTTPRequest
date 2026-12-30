@@ -172,6 +172,16 @@ namespace http
     using HeaderField = std::pair<std::string, std::string>;
     using HeaderFields = std::vector<HeaderField>;
 
+    struct ResponseLimits final
+    {
+        // Total size of the informational and final response header sections.
+        std::size_t maxHeaderSize = 64U * 1024U;
+        // Maximum number of bytes in the decoded response body.
+        std::size_t maxBodySize = 64U * 1024U * 1024U;
+        // Maximum size of a chunk-size line, including its terminating CRLF.
+        std::size_t maxChunkSizeLineSize = 8U * 1024U;
+    };
+
     struct Response final
     {
         Status status;
@@ -1150,9 +1160,11 @@ namespace http
     {
     public:
         explicit Request(const std::string& uriString,
-                         const InternetProtocol protocol = InternetProtocol::v4):
+                         const InternetProtocol protocol = InternetProtocol::v4,
+                         const ResponseLimits limits = {}):
             internetProtocol{protocol},
-            uri{parseUri(uriString.begin(), uriString.end())}
+            uri{parseUri(uriString.begin(), uriString.end())},
+            responseLimits{limits}
         {
         }
 
@@ -1230,6 +1242,9 @@ namespace http
             bool chunkedResponse = false;
             std::size_t expectedChunkSize = 0U;
             bool removeCrlfAfterChunk = false;
+            std::size_t remainingHeaderSize = responseLimits.maxHeaderSize;
+            std::size_t headerSearchOffset = 0U;
+            std::size_t chunkSizeSearchOffset = 0U;
 
             // read the response
             for (;;)
@@ -1259,9 +1274,27 @@ namespace http
                 {
                     // RFC 7230, 3. Message Format
                     // Empty line indicates the end of the header section (RFC 7230, 2.1. Client/Server Messaging)
-                    const auto endIterator = std::search(responseData.cbegin(), responseData.cend(),
-                                                         headerEnd.cbegin(), headerEnd.cend());
-                    if (endIterator == responseData.cend()) break; // wait for the remaining headers
+                    const auto endIterator = std::search(
+                        responseData.cbegin() + static_cast<std::ptrdiff_t>(headerSearchOffset), responseData.cend(),
+                        headerEnd.cbegin(), headerEnd.cend());
+                    if (endIterator == responseData.cend())
+                    {
+                        if (responseData.size() >= remainingHeaderSize)
+                            throw ResponseError{"Response headers exceed size limit"};
+
+                        // Only the last three bytes can start a delimiter split across receives.
+                        headerSearchOffset = responseData.size() -
+                            (std::min)(responseData.size(), headerEnd.size() - 1);
+                        break; // wait for the remaining headers
+                    }
+
+                    const auto headerSize = static_cast<std::size_t>(endIterator - responseData.cbegin()) +
+                        headerEnd.size();
+                    if (headerSize > remainingHeaderSize)
+                        throw ResponseError{"Response headers exceed size limit"};
+
+                    remainingHeaderSize -= headerSize;
+                    headerSearchOffset = 0U;
                     const auto headerBeginIterator = responseData.cbegin();
                     const auto headerEndIterator = endIterator + 2;
 
@@ -1302,7 +1335,6 @@ namespace http
                             // RFC 7230, 3.3.2. Content-Length
                             contentLength = stringToUint<std::size_t>(fieldValue.cbegin(), fieldValue.cend());
                             contentLengthReceived = true;
-                            response.body.reserve(contentLength);
                         }
 
                         response.headerFields.push_back({std::move(fieldName), std::move(fieldValue)});
@@ -1324,6 +1356,10 @@ namespace http
 
                     if (bodyless)
                         return response;
+
+                    if (!chunkedResponse && contentLengthReceived && contentLength > responseLimits.maxBodySize)
+                        throw ResponseError{"Response body exceeds size limit"};
+
                     parsingBody = true;
                 }
 
@@ -1360,12 +1396,30 @@ namespace http
                                     responseData.erase(responseData.begin(), responseData.begin() + 2);
                                 }
 
-                                const auto i = std::search(responseData.begin(), responseData.end(),
-                                                           crlf.begin(), crlf.end());
+                                const auto i = std::search(
+                                    responseData.begin() + static_cast<std::ptrdiff_t>(chunkSizeSearchOffset),
+                                    responseData.end(), crlf.begin(), crlf.end());
 
-                                if (i == responseData.end()) break;
+                                if (i == responseData.end())
+                                {
+                                    if (responseData.size() >= responseLimits.maxChunkSizeLineSize)
+                                        throw ResponseError{"Chunk-size line exceeds size limit"};
 
+                                    // Keep the last byte in the search range in case CRLF is split.
+                                    chunkSizeSearchOffset = responseData.empty() ? 0U : responseData.size() - 1;
+                                    break;
+                                }
+
+                                const auto chunkSizeLineSize = static_cast<std::size_t>(i - responseData.begin()) +
+                                    crlf.size();
+                                if (chunkSizeLineSize > responseLimits.maxChunkSizeLineSize)
+                                    throw ResponseError{"Chunk-size line exceeds size limit"};
+
+                                chunkSizeSearchOffset = 0U;
                                 expectedChunkSize = detail::hexStringToUint<std::size_t>(responseData.begin(), i);
+                                if (expectedChunkSize > responseLimits.maxBodySize - response.body.size())
+                                    throw ResponseError{"Response body exceeds size limit"};
+
                                 responseData.erase(responseData.begin(), i + 2);
 
                                 if (expectedChunkSize == 0)
@@ -1375,6 +1429,9 @@ namespace http
                     }
                     else
                     {
+                        if (responseData.size() > responseLimits.maxBodySize - response.body.size())
+                            throw ResponseError{"Response body exceeds size limit"};
+
                         response.body.insert(response.body.end(), responseData.begin(), responseData.end());
                         responseData.clear();
 
@@ -1394,6 +1451,7 @@ namespace http
 #endif // defined(_WIN32) || defined(__CYGWIN__)
         InternetProtocol internetProtocol;
         Uri uri;
+        ResponseLimits responseLimits;
     };
 }
 
