@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -45,7 +46,7 @@ extern "C" char *_strdup(const char *strSource);
 #  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <netdb.h>
-#  include <sys/select.h>
+#  include <poll.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
 #  include <unistd.h>
@@ -533,11 +534,10 @@ namespace http
 
             void select(const SelectType type, const std::int64_t timeout)
             {
+#if defined(_WIN32) || defined(__CYGWIN__)
                 fd_set descriptorSet;
                 FD_ZERO(&descriptorSet);
                 FD_SET(endpoint, &descriptorSet);
-
-#if defined(_WIN32) || defined(__CYGWIN__)
                 TIMEVAL selectTimeout{
                     static_cast<LONG>(timeout / 1000),
                     static_cast<LONG>((timeout % 1000) * 1000)
@@ -560,27 +560,43 @@ namespace http
                 else if (count == 0)
                     throw ResponseError{"Request timed out"};
 #else
-                timeval selectTimeout{
-                    static_cast<time_t>(timeout / 1000),
-                    static_cast<suseconds_t>((timeout % 1000) * 1000)
-                };
-                auto count = ::select(endpoint + 1,
-                                      (type == SelectType::read) ? &descriptorSet : nullptr,
-                                      (type == SelectType::write) ? &descriptorSet : nullptr,
-                                      nullptr,
-                                      (timeout >= 0) ? &selectTimeout : nullptr);
+                if (endpoint == invalid)
+                    throw std::system_error{EBADF, std::system_category(), "Invalid socket"};
 
-                while (count == -1 && errno == EINTR)
-                    count = ::select(endpoint + 1,
-                                     (type == SelectType::read) ? &descriptorSet : nullptr,
-                                     (type == SelectType::write) ? &descriptorSet : nullptr,
-                                     nullptr,
-                                     (timeout >= 0) ? &selectTimeout : nullptr);
+                const auto startTime = std::chrono::steady_clock::now();
+                auto remaining = timeout;
+                const auto maxPollTimeout = static_cast<std::int64_t>((std::numeric_limits<int>::max)());
+                const auto events = static_cast<short>((type == SelectType::read) ? POLLIN : POLLOUT);
 
-                if (count == -1)
-                    throw std::system_error{errno, std::system_category(), "Failed to select socket"};
-                else if (count == 0)
-                    throw ResponseError{"Request timed out"};
+                for (;;)
+                {
+                    pollfd descriptor{endpoint, events, 0};
+                    const auto pollTimeout = (remaining < 0) ? -1 :
+                        static_cast<int>((std::min)(remaining, maxPollTimeout));
+                    const auto count = ::poll(&descriptor, 1, pollTimeout);
+
+                    if (count > 0)
+                    {
+                        if (descriptor.revents & POLLNVAL)
+                            throw std::system_error{EBADF, std::system_category(), "Invalid socket"};
+
+                        // Let the socket operation handle POLLERR and POLLHUP.
+                        // A hung-up socket may still have unread data.
+                        return;
+                    }
+
+                    if (count == -1 && errno != EINTR)
+                        throw std::system_error{errno, std::system_category(), "Failed to poll socket"};
+
+                    if (timeout >= 0)
+                    {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - startTime).count();
+                        if (elapsed >= timeout)
+                            throw ResponseError{"Request timed out"};
+                        remaining = timeout - elapsed;
+                    }
+                }
 #endif // defined(_WIN32) || defined(__CYGWIN__)
             }
 
@@ -1205,27 +1221,23 @@ namespace http
                 if (size == 0) // disconnected
                 {
                     if (!parsingBody)
-                        throw ResponseError{
-                            "Connection closed before complete response headers"
-                        };
+                        throw ResponseError{"Connection closed before complete response headers"};
 
+                    // HEAD, 204 and 304 responses do not have a message body.
+                    // Preserve their behavior when the peer closes the connection.
                     if (method == "HEAD" ||
                         response.status.code == Status::NoContent ||
                         response.status.code == Status::NotModified)
                         return response;
 
+                    // A completed chunked response returns after its final chunk.
                     if (chunkedResponse)
-                        throw ResponseError{
-                            "Connection closed before final response chunk"
-                        };
+                        throw ResponseError{"Connection closed before final response chunk"};
 
-                    if (contentLengthReceived &&
-                        response.body.size() < contentLength)
-                        throw ResponseError{
-                            "Connection closed before complete response body"
-                        };
+                    if (contentLengthReceived && response.body.size() < contentLength)
+                        throw ResponseError{"Connection closed before complete response body"};
 
-                    // Valid close-delimited response.
+                    // For a close-delimited response, EOF marks the end of the body.
                     return response;
                 }
 
