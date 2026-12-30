@@ -1203,7 +1203,31 @@ namespace http
                 const auto size = socket.recv(tempBuffer.data(), tempBuffer.size(),
                                               (timeout.count() >= 0) ? getRemainingMilliseconds(stopTime) : -1);
                 if (size == 0) // disconnected
+                {
+                    if (!parsingBody)
+                        throw ResponseError{
+                            "Connection closed before complete response headers"
+                        };
+
+                    if (method == "HEAD" ||
+                        response.status.code == Status::NoContent ||
+                        response.status.code == Status::NotModified)
+                        return response;
+
+                    if (chunkedResponse)
+                        throw ResponseError{
+                            "Connection closed before final response chunk"
+                        };
+
+                    if (contentLengthReceived &&
+                        response.body.size() < contentLength)
+                        throw ResponseError{
+                            "Connection closed before complete response body"
+                        };
+
+                    // Valid close-delimited response.
                     return response;
+                }
 
                 responseData.insert(responseData.end(), tempBuffer.begin(), tempBuffer.begin() + size);
 
