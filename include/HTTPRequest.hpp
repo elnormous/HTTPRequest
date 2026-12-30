@@ -1000,9 +1000,18 @@ namespace http
         template <typename T, class Iterator, typename std::enable_if<std::is_unsigned<T>::value>::type* = nullptr>
         T stringToUint(const Iterator begin, const Iterator end)
         {
+            if (begin == end)
+                throw ResponseError{"Empty numeric value"};
+
             T result = 0;
             for (auto i = begin; i != end; ++i)
-                result = T(10U) * result + digitToUint<T>(*i);
+            {
+                const auto digit = digitToUint<T>(*i);
+                if (result > ((std::numeric_limits<T>::max)() - digit) / 10U)
+                    throw ResponseError{"Integer overflow"};
+
+                result = T(10U) * result + digit;
+            }
 
             return result;
         }
@@ -1010,9 +1019,18 @@ namespace http
         template <typename T, class Iterator, typename std::enable_if<std::is_unsigned<T>::value>::type* = nullptr>
         T hexStringToUint(const Iterator begin, const Iterator end)
         {
+            if (begin == end)
+                throw ResponseError{"Empty numeric value"};
+
             T result = 0;
             for (auto i = begin; i != end; ++i)
-                result = T(16U) * result + hexDigitToUint<T>(*i);
+            {
+                const auto digit = hexDigitToUint<T>(*i);
+                if (result > ((std::numeric_limits<T>::max)() - digit) / 10U)
+                    throw ResponseError{"Integer overflow"};
+
+                result = T(16U) * result + digit;
+            }
 
             return result;
         }
