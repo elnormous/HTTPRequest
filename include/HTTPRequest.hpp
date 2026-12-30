@@ -1026,7 +1026,7 @@ namespace http
             for (auto i = begin; i != end; ++i)
             {
                 const auto digit = hexDigitToUint<T>(*i);
-                if (result > ((std::numeric_limits<T>::max)() - digit) / 10U)
+                if (result > ((std::numeric_limits<T>::max)() - digit) / 16U)
                     throw ResponseError{"Integer overflow"};
 
                 result = T(16U) * result + digit;
