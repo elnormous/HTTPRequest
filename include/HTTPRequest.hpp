@@ -1046,6 +1046,62 @@ namespace http
             return result;
         }
 
+        // RFC 9112, 6.3. Message Body Length
+        inline std::size_t parseContentLength(const std::string& fieldValue)
+        {
+            std::size_t contentLength = 0U;
+            bool received = false;
+            auto i = fieldValue.cbegin();
+            const auto end = fieldValue.cend();
+
+            for (;;)
+            {
+                const auto separator = std::find(i, end, ',');
+                const auto begin = skipWhiteSpaces(i, separator);
+                auto last = separator;
+                while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
+
+                const auto length = stringToUint<std::size_t>(begin, last);
+                if (received && length != contentLength)
+                    throw ResponseError{"Conflicting Content-Length values"};
+
+                contentLength = length;
+                received = true;
+                if (separator == end) return contentLength;
+                i = separator + 1;
+            }
+        }
+
+        // RFC 9112, 6.1. Transfer-Encoding
+        inline void parseTransferEncoding(const std::string& fieldValue, bool& chunked)
+        {
+            auto i = fieldValue.cbegin();
+            const auto end = fieldValue.cend();
+
+            for (;;)
+            {
+                const auto separator = std::find(i, end, ',');
+                const auto begin = skipWhiteSpaces(i, separator);
+                auto last = separator;
+                while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
+
+                // Ignore empty list members. Chunked is the only supported transfer coding.
+                if (begin != last)
+                {
+                    const std::string coding(begin, last);
+                    if (toLower(coding) != "chunked")
+                        throw ResponseError{"Unsupported transfer encoding: " + coding};
+                    if (chunked)
+                        throw ResponseError{"Duplicate chunked transfer encoding"};
+
+                    chunked = true;
+                }
+
+                if (separator == end) break;
+                i = separator + 1;
+            }
+        }
+
         // RFC 7230, 3.1.1. Request Line
         inline std::string encodeRequestLine(const std::string& method, const std::string& target)
         {
@@ -1316,7 +1372,8 @@ namespace http
                         method == "HEAD" ||
                         statusCode == Status::NoContent ||
                         statusCode == Status::NotModified;
-                    const bool mayHaveBody = !bodyless && !connectTunnel;
+                    bool transferEncodingReceived = false;
+                    bool contentLengthHeaderReceived = false;
 
                     while (i != headerEndIterator)
                     {
@@ -1326,20 +1383,10 @@ namespace http
                         auto fieldName = std::move(headerFieldResult.second.first);
                         auto fieldValue = std::move(headerFieldResult.second.second);
 
-                        if (mayHaveBody && fieldName == "transfer-encoding")
-                        {
-                            // RFC 7230, 3.3.1. Transfer-Encoding
-                            if (fieldValue == "chunked")
-                                chunkedResponse = true;
-                            else
-                                throw ResponseError{"Unsupported transfer encoding: " + fieldValue};
-                        }
-                        else if (mayHaveBody && fieldName == "content-length")
-                        {
-                            // RFC 7230, 3.3.2. Content-Length
-                            contentLength = stringToUint<std::size_t>(fieldValue.cbegin(), fieldValue.cend());
-                            contentLengthReceived = true;
-                        }
+                        if (fieldName == "transfer-encoding")
+                            transferEncodingReceived = true;
+                        else if (fieldName == "content-length")
+                            contentLengthHeaderReceived = true;
 
                         response.headerFields.push_back({std::move(fieldName), std::move(fieldValue)});
 
@@ -1361,6 +1408,33 @@ namespace http
                     if (bodyless)
                         return response;
 
+                    // Determine framing only after all header fields have been received.
+                    // RFC 9112, 6.3: reject ambiguous Transfer-Encoding and Content-Length.
+                    if (transferEncodingReceived && contentLengthHeaderReceived)
+                        throw ResponseError{"Both Transfer-Encoding and Content-Length received"};
+
+                    if (transferEncodingReceived && response.status.version.major == 1 &&
+                        response.status.version.minor == 0)
+                        throw ResponseError{"Transfer-Encoding is not allowed in HTTP/1.0"};
+
+                    for (const auto& headerField : response.headerFields)
+                    {
+                        if (headerField.first == "transfer-encoding")
+                            parseTransferEncoding(headerField.second, chunkedResponse);
+                        else if (headerField.first == "content-length")
+                        {
+                            const auto length = parseContentLength(headerField.second);
+                            if (contentLengthReceived && length != contentLength)
+                                throw ResponseError{"Conflicting Content-Length values"};
+
+                            contentLength = length;
+                            contentLengthReceived = true;
+                        }
+                    }
+
+                    if (transferEncodingReceived && !chunkedResponse)
+                        throw ResponseError{"Empty transfer encoding"};
+
                     if (responseLimits.maxBodySize != 0 && !chunkedResponse && contentLengthReceived &&
                         contentLength > responseLimits.maxBodySize)
                         throw ResponseError{"Response body exceeds size limit"};
@@ -1370,7 +1444,7 @@ namespace http
 
                 if (parsingBody)
                 {
-                    // Content-Length must be ignored if Transfer-Encoding is received (RFC 7230, 3.2. Content-Length)
+                    // The response framing has been established from the complete header section.
                     if (chunkedResponse)
                     {
                         // RFC 7230, 4.1. Chunked Transfer Coding
@@ -1437,15 +1511,19 @@ namespace http
                     }
                     else
                     {
+                        const auto toWrite = contentLengthReceived ?
+                            (std::min)(contentLength - response.body.size(), responseData.size()) :
+                            responseData.size();
                         if (responseLimits.maxBodySize != 0 &&
-                            responseData.size() > responseLimits.maxBodySize - response.body.size())
+                            toWrite > responseLimits.maxBodySize - response.body.size())
                             throw ResponseError{"Response body exceeds size limit"};
 
-                        response.body.insert(response.body.end(), responseData.begin(), responseData.end());
+                        response.body.insert(response.body.end(), responseData.begin(),
+                                             responseData.begin() + static_cast<std::ptrdiff_t>(toWrite));
                         responseData.clear();
 
                         // got the whole content
-                        if (contentLengthReceived && response.body.size() >= contentLength)
+                        if (contentLengthReceived && response.body.size() == contentLength)
                             return response;
                     }
                 }
