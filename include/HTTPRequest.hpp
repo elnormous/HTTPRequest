@@ -176,6 +176,7 @@ namespace http
     {
         // A limit of zero disables the corresponding size check.
         // Total size of the informational and final response header sections.
+        // Also limits the trailer section separately.
         std::size_t maxHeaderSize = 64U * 1024U;
         // Maximum number of bytes in the decoded response body.
         std::size_t maxBodySize = 64U * 1024U * 1024U;
@@ -188,6 +189,7 @@ namespace http
         Status status;
         HeaderFields headerFields;
         std::vector<std::uint8_t> body;
+        HeaderFields trailerFields{};
     };
 
     inline namespace detail
@@ -1046,6 +1048,74 @@ namespace http
             return result;
         }
 
+        // RFC 9112, 7.1.1. Chunk Extensions
+        template <class Iterator>
+        std::size_t parseChunkSize(const Iterator begin, const Iterator end)
+        {
+            auto i = begin;
+            for (; i != end && (isDigitChar(*i) ||
+                 (*i >= 'A' && *i <= 'F') || (*i >= 'a' && *i <= 'f')); ++i) {}
+
+            const auto size = hexStringToUint<std::size_t>(begin, i);
+
+            // Validate and ignore chunk extensions.
+            while (i != end)
+            {
+                i = skipWhiteSpaces(i, end);
+                if (i == end || *i++ != ';')
+                    throw ResponseError{"Invalid chunk extension"};
+
+                i = skipWhiteSpaces(i, end);
+                const auto nameBegin = i;
+                for (; i != end && isTokenChar(*i); ++i) {}
+
+                if (i == nameBegin)
+                    throw ResponseError{"Invalid chunk extension"};
+
+                auto value = skipWhiteSpaces(i, end);
+                if (value != end && *value == '=')
+                {
+                    i = skipWhiteSpaces(++value, end);
+                    if (i == end)
+                        throw ResponseError{"Invalid chunk extension"};
+
+                    if (*i == '"')
+                    {
+                        ++i;
+                        for (;;)
+                        {
+                            if (i == end)
+                                throw ResponseError{"Invalid chunk extension"};
+
+                            auto c = *i++;
+                            if (c == '"') break;
+
+                            if (c == '\\')
+                            {
+                                if (i == end)
+                                    throw ResponseError{"Invalid chunk extension"};
+
+                                c = *i++;
+                            }
+
+                            if (!isWhiteSpaceChar(c) && !isVisibleChar(c) && !isObsoleteTextChar(c))
+                                throw ResponseError{"Invalid chunk extension"};
+                        }
+                    }
+                    else
+                    {
+                        const auto valueBegin = i;
+                        for (; i != end && isTokenChar(*i); ++i) {}
+
+                        if (i == valueBegin)
+                            throw ResponseError{"Invalid chunk extension"};
+                    }
+                }
+            }
+
+            return size;
+        }
+
         // RFC 9112, 6.3. Message Body Length
         inline std::size_t parseContentLength(const std::string& fieldValue)
         {
@@ -1299,9 +1369,12 @@ namespace http
             bool chunkedResponse = false;
             std::size_t expectedChunkSize = 0U;
             bool removeCrlfAfterChunk = false;
+            bool parsingTrailers = false;
             std::size_t remainingHeaderSize = responseLimits.maxHeaderSize;
+            std::size_t remainingTrailerSize = responseLimits.maxHeaderSize;
             std::size_t headerSearchOffset = 0U;
             std::size_t chunkSizeSearchOffset = 0U;
+            std::size_t trailerSearchOffset = 0U;
 
             // read the response
             for (;;)
@@ -1315,7 +1388,10 @@ namespace http
 
                     // Only final responses that may contain a body reach this point.
 
-                    // A completed chunked response returns after its final chunk.
+                    // A completed chunked response also requires the final empty trailer line.
+                    if (parsingTrailers)
+                        throw ResponseError{"Connection closed before complete response trailers"};
+
                     if (chunkedResponse)
                         throw ResponseError{"Connection closed before final response chunk"};
 
@@ -1447,10 +1523,52 @@ namespace http
                     // The response framing has been established from the complete header section.
                     if (chunkedResponse)
                     {
-                        // RFC 7230, 4.1. Chunked Transfer Coding
+                        // RFC 9112, 7.1. Chunked Transfer Coding
                         for (;;)
                         {
-                            if (expectedChunkSize > 0)
+                            if (parsingTrailers)
+                            {
+                                const auto i = std::search(
+                                    responseData.cbegin() + static_cast<std::ptrdiff_t>(trailerSearchOffset),
+                                    responseData.cend(), crlf.cbegin(), crlf.cend());
+
+                                if (i == responseData.cend())
+                                {
+                                    if (responseLimits.maxHeaderSize != 0 &&
+                                        responseData.size() >= remainingTrailerSize)
+                                        throw ResponseError{"Response trailers exceed size limit"};
+
+                                    // Keep the last byte in the search range in case CRLF is split.
+                                    trailerSearchOffset = responseData.empty() ? 0U : responseData.size() - 1;
+                                    break;
+                                }
+
+                                if (responseLimits.maxHeaderSize != 0)
+                                {
+                                    const auto trailerLineSize = static_cast<std::size_t>(i - responseData.cbegin()) +
+                                        crlf.size();
+                                    if (trailerLineSize > remainingTrailerSize)
+                                        throw ResponseError{"Response trailers exceed size limit"};
+
+                                    remainingTrailerSize -= trailerLineSize;
+                                }
+
+                                trailerSearchOffset = 0U;
+
+                                // The empty line terminates the entire chunked response.
+                                if (i == responseData.cbegin())
+                                    return response;
+
+                                const auto trailerFieldResult = parseHeaderField(responseData.cbegin(), i + 2);
+                                const auto& fieldName = trailerFieldResult.second.first;
+                                if (fieldName == "content-length" || fieldName == "transfer-encoding")
+                                    throw ResponseError{"Invalid framing field in response trailers"};
+
+                                // RFC 9112, 7.1.2: retain trailers separately from headers.
+                                response.trailerFields.push_back(std::move(trailerFieldResult.second));
+                                responseData.erase(responseData.cbegin(), i + 2);
+                            }
+                            else if (expectedChunkSize > 0)
                             {
                                 const auto toWrite = (std::min)(expectedChunkSize, responseData.size());
                                 response.body.insert(response.body.end(), responseData.begin(),
@@ -1497,7 +1615,7 @@ namespace http
                                     throw ResponseError{"Chunk-size line exceeds size limit"};
 
                                 chunkSizeSearchOffset = 0U;
-                                expectedChunkSize = detail::hexStringToUint<std::size_t>(responseData.begin(), i);
+                                expectedChunkSize = parseChunkSize(responseData.begin(), i);
                                 if (responseLimits.maxBodySize != 0 &&
                                     expectedChunkSize > responseLimits.maxBodySize - response.body.size())
                                     throw ResponseError{"Response body exceeds size limit"};
@@ -1505,7 +1623,7 @@ namespace http
                                 responseData.erase(responseData.begin(), i + 2);
 
                                 if (expectedChunkSize == 0)
-                                    return response;
+                                    parsingTrailers = true;
                             }
                         }
                     }
