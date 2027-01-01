@@ -708,12 +708,11 @@ namespace http
         template <class Iterator>
         Iterator skipWhiteSpaces(const Iterator begin, const Iterator end)
         {
-            auto i = begin;
-            for (i = begin; i != end; ++i)
+            for (auto i = begin; i != end; ++i)
                 if (!isWhiteSpaceChar(*i))
-                    break;
+                    return i;
 
-            return i;
+            return end;
         }
 
         // RFC 5234, Appendix B.1. Core Rules
