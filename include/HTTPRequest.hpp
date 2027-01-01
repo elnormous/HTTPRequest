@@ -1453,11 +1453,11 @@ namespace http
 
                     while (i != headerEndIterator)
                     {
-                        auto headerFieldResult = parseHeaderField(i, headerEndIterator);
+                        const auto headerFieldResult = parseHeaderField(i, headerEndIterator);
                         i = headerFieldResult.first;
 
-                        auto fieldName = std::move(headerFieldResult.second.first);
-                        auto fieldValue = std::move(headerFieldResult.second.second);
+                        const auto fieldName = std::move(headerFieldResult.second.first);
+                        const auto fieldValue = std::move(headerFieldResult.second.second);
 
                         if (fieldName == "transfer-encoding")
                             transferEncodingReceived = true;
