@@ -954,18 +954,18 @@ namespace http
         template <class Iterator>
         std::pair<Iterator, HeaderField> parseHeaderField(const Iterator begin, const Iterator end)
         {
-            auto tokenResult = parseToken(begin, end);
+            const auto tokenResult = parseToken(begin, end);
             auto i = tokenResult.first;
-            auto fieldName = toLower(tokenResult.second);
+            const auto fieldName = toLower(tokenResult.second);
 
             if (i == end || *i++ != ':')
                 throw ResponseError{"Invalid header"};
 
             i = skipWhiteSpaces(i, end);
 
-            auto valueResult = parseFieldContent(i, end);
+            const auto valueResult = parseFieldContent(i, end);
             i = valueResult.first;
-            auto fieldValue = std::move(valueResult.second);
+            const auto fieldValue = std::move(valueResult.second);
 
             if (i == end || *i++ != '\r')
                 throw ResponseError{"Invalid header"};
@@ -992,7 +992,7 @@ namespace http
             if (i == end || *i++ != ' ')
                 throw ResponseError{"Invalid status line"};
 
-            auto reasonPhraseResult = parseReasonPhrase(i, end);
+            const auto reasonPhraseResult = parseReasonPhrase(i, end);
             i = reasonPhraseResult.first;
 
             if (i == end || *i++ != '\r')
@@ -1433,7 +1433,7 @@ namespace http
                     const auto headerBeginIterator = responseData.cbegin();
                     const auto headerEndIterator = endIterator + 2;
 
-                    auto statusLineResult = parseStatusLine(headerBeginIterator, headerEndIterator);
+                    const auto statusLineResult = parseStatusLine(headerBeginIterator, headerEndIterator);
                     auto i = statusLineResult.first;
 
                     response.status = std::move(statusLineResult.second);
