@@ -1289,7 +1289,7 @@ namespace http
                                                     const std::vector<uint8_t>& body,
                                                     HeaderFields headerFields)
         {
-            if (uri.scheme != "http")
+            if (toLower(uri.scheme) != "http")
                 throw RequestError{"Only HTTP scheme is supported"};
 
             if (method == "CONNECT")
