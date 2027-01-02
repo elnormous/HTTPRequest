@@ -782,9 +782,8 @@ namespace http
         inline bool isValidIpv4Address(const std::string& address)
         {
             unsigned int octets = 0;
-            std::size_t begin = 0U;
 
-            for (;;)
+            for (std::size_t begin = 0U;;)
             {
                 const auto separator = address.find('.', begin);
                 const auto end = separator == std::string::npos ? address.size() : separator;
@@ -814,8 +813,7 @@ namespace http
         {
             if (address.empty()) return true;
 
-            std::size_t begin = 0U;
-            for (;;)
+            for (std::size_t begin = 0U;;)
             {
                 const auto separator = address.find(':', begin);
                 const auto end = separator == std::string::npos ? address.size() : separator;
@@ -1349,12 +1347,10 @@ namespace http
         {
             std::size_t contentLength = 0U;
             bool received = false;
-            auto i = fieldValue.cbegin();
-            const auto end = fieldValue.cend();
 
-            for (;;)
+            for (auto i = fieldValue.cbegin();;)
             {
-                const auto separator = std::find(i, end, ',');
+                const auto separator = std::find(i, fieldValue.cend(), ',');
                 const auto begin = skipWhiteSpaces(i, separator);
                 auto last = separator;
                 while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
@@ -1365,7 +1361,7 @@ namespace http
 
                 contentLength = length;
                 received = true;
-                if (separator == end) return contentLength;
+                if (separator == fieldValue.cend()) return contentLength;
                 i = separator + 1;
             }
         }
@@ -1373,12 +1369,9 @@ namespace http
         // RFC 9112, 6.1. Transfer-Encoding
         inline void parseTransferEncoding(const std::string& fieldValue, bool& chunked)
         {
-            auto i = fieldValue.cbegin();
-            const auto end = fieldValue.cend();
-
-            for (;;)
+            for (auto i = fieldValue.cbegin();;)
             {
-                const auto separator = std::find(i, end, ',');
+                const auto separator = std::find(i, fieldValue.cend(), ',');
                 const auto begin = skipWhiteSpaces(i, separator);
                 auto last = separator;
                 while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
@@ -1395,7 +1388,7 @@ namespace http
                     chunked = true;
                 }
 
-                if (separator == end) break;
+                if (separator == fieldValue.cend()) break;
                 i = separator + 1;
             }
         }
@@ -1552,11 +1545,9 @@ namespace http
                 if (fieldName == "connection")
                 {
                     // Connection options must not remove end-to-end framing or routing fields.
-                    auto i = headerField.second.cbegin();
-                    const auto end = headerField.second.cend();
-                    for (;;)
+                    for (auto i = headerField.second.cbegin();;)
                     {
-                        const auto separator = std::find(i, end, ',');
+                        const auto separator = std::find(i, headerField.second.cend(), ',');
                         const auto begin = skipWhiteSpaces(i, separator);
                         auto last = separator;
                         while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
@@ -1576,7 +1567,7 @@ namespace http
                             if (option == "close") connectionClose = true;
                         }
 
-                        if (separator == end) break;
+                        if (separator == headerField.second.cend()) break;
                         i = separator + 1;
                     }
                 }
