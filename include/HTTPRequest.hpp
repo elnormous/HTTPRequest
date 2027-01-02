@@ -1171,9 +1171,45 @@ namespace http
             }
         }
 
-        // RFC 7230, 3.1.1. Request Line
+        // RFC 3986, 2. Characters
+        inline bool isValidUriComponent(const std::string& value, const std::string& additionalChars)
+        {
+            static const std::string uriChars = "-._~!$&'()*+,;=";
+
+            const auto isHexDigit = [](const char c) noexcept {
+                return isDigitChar(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+            };
+
+            for (std::size_t i = 0; i < value.size(); ++i)
+            {
+                const auto c = value[i];
+                if (isAlphaChar(c) || isDigitChar(c) ||
+                    (c != '\0' && (uriChars.find(c) != std::string::npos ||
+                                   additionalChars.find(c) != std::string::npos)))
+                    continue;
+
+                if (c != '%' || value.size() - i < 3 ||
+                    !isHexDigit(value[i + 1]) || !isHexDigit(value[i + 2]))
+                    return false;
+
+                i += 2;
+            }
+
+            return true;
+        }
+
+        // RFC 9112, 3. Request Line
         inline std::string encodeRequestLine(const std::string& method, const std::string& target)
         {
+            if (method.empty() || !std::all_of(method.begin(), method.end(), [](const char c) noexcept {
+                return isTokenChar(c);
+            }))
+                throw RequestError{"Invalid request method"};
+
+            if (target.empty() || (target.front() != '/' && !(method == "OPTIONS" && target == "*")) ||
+                !isValidUriComponent(target, ":@/?"))
+                throw RequestError{"Invalid request target"};
+
             return method + " " + target + " HTTP/1.1\r\n";
         }
 
@@ -1255,17 +1291,85 @@ namespace http
             if (uri.scheme != "http")
                 throw RequestError{"Only HTTP scheme is supported"};
 
+            if (method == "CONNECT")
+                throw RequestError{"HTTP CONNECT tunnels are not supported"};
+
             // RFC 7230, 5.3. Request Target
             const std::string requestTarget = uri.path + (uri.query.empty() ? ""  : '?' + uri.query);
 
-            // RFC 7230, 5.4. Host
-            headerFields.push_back({"Host", uri.host});
+            const bool uriAuthorization = !uri.user.empty() || !uri.password.empty();
+            bool authorizationReceived = uriAuthorization;
+            bool connectionClose = false;
+            for (const auto& headerField : headerFields)
+            {
+                const auto fieldName = toLower(headerField.first);
+                if (fieldName == "host" || fieldName == "content-length")
+                    throw RequestError{"Request header is generated automatically: " + headerField.first};
+
+                if (fieldName == "transfer-encoding")
+                    throw RequestError{"Request transfer encoding is not supported"};
+
+                if (fieldName == "authorization")
+                {
+                    if (authorizationReceived)
+                        throw RequestError{"Duplicate Authorization header"};
+
+                    authorizationReceived = true;
+                }
+
+                if (fieldName == "connection")
+                {
+                    // Connection options must not remove end-to-end framing or routing fields.
+                    auto i = headerField.second.cbegin();
+                    const auto end = headerField.second.cend();
+                    for (;;)
+                    {
+                        const auto separator = std::find(i, end, ',');
+                        const auto begin = skipWhiteSpaces(i, separator);
+                        auto last = separator;
+                        while (last != begin && isWhiteSpaceChar(*(last - 1))) --last;
+
+                        if (begin != last)
+                        {
+                            if (!std::all_of(begin, last, [](const char c) noexcept {
+                                return isTokenChar(c);
+                            }))
+                                throw RequestError{"Invalid Connection option"};
+
+                            const auto option = toLower(std::string(begin, last));
+                            if (option == "host" || option == "content-length" ||
+                                option == "transfer-encoding" || option == "authorization")
+                                throw RequestError{"Invalid Connection option"};
+
+                            if (option == "close") connectionClose = true;
+                        }
+
+                        if (separator == end) break;
+                        i = separator + 1;
+                    }
+                }
+            }
+
+            // RFC 9112, 3.2. Host
+            if (uri.host.empty() || !isValidUriComponent(uri.host, ""))
+                throw RequestError{"Invalid request host"};
+
+            if (!std::all_of(uri.port.begin(), uri.port.end(), [](const char c) noexcept {
+                return isDigitChar(c);
+            }))
+                throw RequestError{"Invalid request port"};
+
+            headerFields.push_back({"Host", uri.host + (uri.port.empty() ? "" : ':' + uri.port)});
 
             // RFC 7230, 3.3.2. Content-Length
             headerFields.push_back({"Content-Length", std::to_string(body.size())});
 
+            // RFC 9112, 9.3. Persistence
+            if (!connectionClose)
+                headerFields.push_back({"Connection", "close"});
+
             // RFC 7617, 2. The 'Basic' Authentication Scheme
-            if (!uri.user.empty() || !uri.password.empty())
+            if (uriAuthorization)
             {
                 std::string userinfo = uri.user + ':' + uri.password;
                 headerFields.push_back({"Authorization", "Basic " + encodeBase64(userinfo.begin(), userinfo.end())});
@@ -1312,8 +1416,7 @@ namespace http
         {
             const auto stopTime = std::chrono::steady_clock::now() + timeout;
 
-            if (uri.scheme != "http")
-                throw RequestError{"Only HTTP scheme is supported"};
+            const auto requestData = encodeHtml(uri, method, body, headerFields);
 
             addrinfo hints = {};
             hints.ai_family = getAddressFamily(internetProtocol);
@@ -1331,7 +1434,6 @@ namespace http
 
             const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addressInfo{info, freeaddrinfo};
 
-            const auto requestData = encodeHtml(uri, method, body, headerFields);
 
             Socket socket{internetProtocol};
 
