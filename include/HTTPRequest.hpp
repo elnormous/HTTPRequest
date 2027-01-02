@@ -84,6 +84,8 @@ namespace http
         std::string path;
         std::string query;
         std::string fragment;
+        bool hasQuery = false;
+        bool hasUserInfo = false;
     };
 
     struct Version final
@@ -735,6 +737,178 @@ namespace http
                 throw ResponseError{"Invalid hex digit"};
         }
 
+        inline bool isValidUriComponent(const std::string& value, const std::string& additionalChars);
+
+        // RFC 3986, 2.1. Percent-Encoding
+        inline std::string decodeUriComponent(const std::string& value, const bool unreservedOnly = false)
+        {
+            static const std::string unreservedChars = "-._~";
+
+            const auto isHexDigit = [](const char c) noexcept {
+                return isDigitChar(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+            };
+
+            std::string result;
+            result.reserve(value.size());
+            for (std::size_t i = 0; i < value.size(); ++i)
+            {
+                auto c = value[i];
+                if (c == '%')
+                {
+                    if (value.size() - i < 3 || !isHexDigit(value[i + 1]) || !isHexDigit(value[i + 2]))
+                        throw RequestError{"Invalid URI percent encoding"};
+
+                    c = static_cast<char>(hexDigitToUint<std::uint8_t>(value[i + 1]) * 16U +
+                                          hexDigitToUint<std::uint8_t>(value[i + 2]));
+                    i += 2;
+
+                    if (unreservedOnly && !isAlphaChar(c) && !isDigitChar(c) &&
+                        unreservedChars.find(c) == std::string::npos)
+                        throw RequestError{"Unsupported percent-encoded host character"};
+                }
+
+                result.push_back(c);
+            }
+
+            return result;
+        }
+
+        // RFC 3986, 3.2.2. IPv4address
+        inline bool isValidIpv4Address(const std::string& address)
+        {
+            unsigned int octets = 0;
+            std::size_t begin = 0U;
+
+            for (;;)
+            {
+                const auto separator = address.find('.', begin);
+                const auto end = separator == std::string::npos ? address.size() : separator;
+                const auto length = end - begin;
+                if (length == 0 || length > 3 || (length > 1 && address[begin] == '0'))
+                    return false;
+
+                unsigned int octet = 0;
+                for (auto i = begin; i != end; ++i)
+                {
+                    if (!isDigitChar(address[i]))
+                        return false;
+
+                    octet = octet * 10U + static_cast<unsigned int>(address[i] - '0');
+                }
+
+                if (octet > 255U || ++octets > 4U)
+                    return false;
+
+                if (separator == std::string::npos) return octets == 4U;
+                begin = separator + 1;
+            }
+        }
+
+        // RFC 3986, 3.2.2. IPv6address
+        inline bool countIpv6Parts(const std::string& address, const bool allowIpv4, unsigned int& parts)
+        {
+            if (address.empty()) return true;
+
+            std::size_t begin = 0U;
+            for (;;)
+            {
+                const auto separator = address.find(':', begin);
+                const auto end = separator == std::string::npos ? address.size() : separator;
+                const auto length = end - begin;
+                if (length == 0) return false;
+
+                if (allowIpv4 && separator == std::string::npos && address.find('.', begin) != std::string::npos)
+                {
+                    if (!isValidIpv4Address(address.substr(begin)))
+                        return false;
+
+                    parts += 2U;
+                }
+                else
+                {
+                    if (length > 4 || !std::all_of(address.begin() + static_cast<std::ptrdiff_t>(begin),
+                        address.begin() + static_cast<std::ptrdiff_t>(end), [](const char c) noexcept {
+                            return isDigitChar(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+                        }))
+                        return false;
+
+                    ++parts;
+                }
+
+                if (parts > 8U) return false;
+                if (separator == std::string::npos) return true;
+                begin = separator + 1;
+            }
+        }
+
+        inline bool isValidIpv6Address(const std::string& address)
+        {
+            if (address.empty()) return false;
+
+            unsigned int parts = 0;
+            const auto compression = address.find("::");
+            if (compression == std::string::npos)
+                return countIpv6Parts(address, true, parts) && parts == 8U;
+
+            if (address.find("::", compression + 2) != std::string::npos)
+                return false;
+
+            return countIpv6Parts(address.substr(0, compression), false, parts) &&
+                countIpv6Parts(address.substr(compression + 2), true, parts) && parts < 8U;
+        }
+
+        inline std::string normalizeUriHost(const std::string& host)
+        {
+            if (host.empty())
+                throw RequestError{"Invalid request host"};
+
+            if (host.find(':') != std::string::npos)
+            {
+                if (!isValidIpv6Address(host))
+                    throw RequestError{"Invalid IPv6 address"};
+
+                return host;
+            }
+
+            if (!isValidUriComponent(host, ""))
+                throw RequestError{"Invalid request host"};
+
+            // RFC 3986, 6.2.2.2: unreserved octets can be decoded without changing URI semantics.
+            return decodeUriComponent(host, true);
+        }
+
+        inline bool isValidUriPort(const std::string& port)
+        {
+            if (port.empty()) return true; // use the default port
+
+            unsigned int value = 0U;
+            for (const auto c : port)
+            {
+                if (!isDigitChar(c))
+                    return false;
+
+                const auto digit = static_cast<unsigned int>(c - '0');
+                if (value > (65535U - digit) / 10U)
+                    return false;
+
+                value = value * 10U + digit;
+            }
+
+            return value != 0U;
+        }
+
+        // RFC 7617, 2. The 'Basic' Authentication Scheme
+        inline bool isValidUriCredentials(const std::string& user, const std::string& password)
+        {
+            const auto isControl = [](const char c) noexcept {
+                return static_cast<unsigned char>(c) < 0x20U || c == 0x7F;
+            };
+
+            return user.find(':') == std::string::npos &&
+                std::none_of(user.begin(), user.end(), isControl) &&
+                std::none_of(password.begin(), password.end(), isControl);
+        }
+
         // RFC 3986, 3. Syntax Components
         template <class Iterator>
         Uri parseUri(const Iterator begin, const Iterator end)
@@ -767,6 +941,9 @@ namespace http
             if (fragmentPosition != std::string::npos)
             {
                 result.fragment = authority.substr(fragmentPosition + 1);
+                if (!isValidUriComponent(result.fragment, ":@/?"))
+                    throw RequestError{"Invalid URI fragment"};
+
                 authority.resize(fragmentPosition); // remove the fragment part
             }
 
@@ -774,7 +951,11 @@ namespace http
             const auto queryPosition = authority.find('?');
             if (queryPosition != std::string::npos)
             {
+                result.hasQuery = true;
                 result.query = authority.substr(queryPosition + 1);
+                if (!isValidUriComponent(result.query, ":@/?"))
+                    throw RequestError{"Invalid URI query"};
+
                 authority.resize(queryPosition); // remove the query part
             }
 
@@ -784,6 +965,9 @@ namespace http
             {
                 // RFC 3986, 3.3. Path
                 result.path = authority.substr(pathPosition);
+                if (!isValidUriComponent(result.path, ":@/"))
+                    throw RequestError{"Invalid URI path"};
+
                 authority.resize(pathPosition);
             }
             else
@@ -794,16 +978,22 @@ namespace http
             const auto hostPosition = authority.find('@');
             if (hostPosition != std::string::npos)
             {
+                result.hasUserInfo = true;
                 userinfo = authority.substr(0, hostPosition);
+                if (!isValidUriComponent(userinfo, ":"))
+                    throw RequestError{"Invalid URI user information"};
 
                 const auto passwordPosition = userinfo.find(':');
                 if (passwordPosition != std::string::npos)
                 {
-                    result.user = userinfo.substr(0, passwordPosition);
-                    result.password = userinfo.substr(passwordPosition + 1);
+                    result.user = decodeUriComponent(userinfo.substr(0, passwordPosition));
+                    result.password = decodeUriComponent(userinfo.substr(passwordPosition + 1));
                 }
                 else
-                    result.user = userinfo;
+                    result.user = decodeUriComponent(userinfo);
+
+                if (!isValidUriCredentials(result.user, result.password))
+                    throw RequestError{"Invalid URI credentials"};
 
                 result.host = authority.substr(hostPosition + 1);
             }
@@ -811,13 +1001,46 @@ namespace http
                 result.host = authority;
 
             // RFC 3986, 3.2.2. Host
-            const auto portPosition = result.host.find(':');
-            if (portPosition != std::string::npos)
+            if (result.host.empty())
+                throw RequestError{"Invalid request host"};
+
+            if (result.host.front() == '[')
             {
-                // RFC 3986, 3.2.3. Port
-                result.port = result.host.substr(portPosition + 1);
-                result.host.resize(portPosition);
+                const auto bracketPosition = result.host.find(']');
+                if (bracketPosition == std::string::npos)
+                    throw RequestError{"Invalid IP literal"};
+
+                const auto address = result.host.substr(1, bracketPosition - 1);
+                if (!isValidIpv6Address(address))
+                    throw RequestError{"Invalid or unsupported IP literal"};
+
+                if (bracketPosition + 1 < result.host.size())
+                {
+                    if (result.host[bracketPosition + 1] != ':')
+                        throw RequestError{"Invalid request host"};
+
+                    // RFC 3986, 3.2.3. Port
+                    result.port = result.host.substr(bracketPosition + 2);
+                }
+
+                // Keep the address unbracketed for getaddrinfo().
+                result.host = address;
             }
+            else
+            {
+                const auto portPosition = result.host.find(':');
+                if (portPosition != std::string::npos)
+                {
+                    // RFC 3986, 3.2.3. Port
+                    result.port = result.host.substr(portPosition + 1);
+                    result.host.resize(portPosition);
+                }
+
+                result.host = normalizeUriHost(result.host);
+            }
+
+            if (!isValidUriPort(result.port))
+                throw RequestError{"Invalid request port"};
 
             return result;
         }
@@ -1296,9 +1519,12 @@ namespace http
                 throw RequestError{"HTTP CONNECT tunnels are not supported"};
 
             // RFC 7230, 5.3. Request Target
-            const std::string requestTarget = uri.path + (uri.query.empty() ? ""  : '?' + uri.query);
+            const std::string requestTarget = (uri.path.empty() ? "/" : uri.path) +
+                ((uri.hasQuery || !uri.query.empty()) ? '?' + uri.query : "");
 
-            const bool uriAuthorization = !uri.user.empty() || !uri.password.empty();
+            const bool uriAuthorization = uri.hasUserInfo || !uri.user.empty() || !uri.password.empty();
+            if (uriAuthorization && !isValidUriCredentials(uri.user, uri.password))
+                throw RequestError{"Invalid URI credentials"};
             bool authorizationReceived = uriAuthorization;
             bool connectionClose = false;
             for (const auto& headerField : headerFields)
@@ -1352,15 +1578,13 @@ namespace http
             }
 
             // RFC 9112, 3.2. Host
-            if (uri.host.empty() || !isValidUriComponent(uri.host, ""))
-                throw RequestError{"Invalid request host"};
+            const auto host = normalizeUriHost(uri.host);
+            const auto hostField = host.find(':') != std::string::npos ? '[' + host + ']' : host;
 
-            if (!std::all_of(uri.port.begin(), uri.port.end(), [](const char c) noexcept {
-                return isDigitChar(c);
-            }))
+            if (!isValidUriPort(uri.port))
                 throw RequestError{"Invalid request port"};
 
-            headerFields.push_back({"Host", uri.host + (uri.port.empty() ? "" : ':' + uri.port)});
+            headerFields.push_back({"Host", hostField + (uri.port.empty() ? "" : ':' + uri.port)});
 
             // RFC 7230, 3.3.2. Content-Length
             headerFields.push_back({"Content-Length", std::to_string(body.size())});
