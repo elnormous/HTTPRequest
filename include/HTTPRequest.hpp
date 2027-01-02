@@ -1660,7 +1660,8 @@ namespace http
             const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addressInfo{info, freeaddrinfo};
 
 
-            Socket socket{internetProtocol};
+            if (!addressInfo)
+                throw ResponseError{"No resolved addresses"};
 
             const auto getRemainingMilliseconds = [](const std::chrono::steady_clock::time_point time) noexcept -> std::int64_t {
                 const auto now = std::chrono::steady_clock::now();
@@ -1668,9 +1669,27 @@ namespace http
                 return (remainingTime.count() > 0) ? remainingTime.count() : 0;
             };
 
-            // take the first address from the list
-            socket.connect(addressInfo->ai_addr, static_cast<socklen_t>(addressInfo->ai_addrlen),
-                           (timeout.count() >= 0) ? getRemainingMilliseconds(stopTime) : -1);
+            // Try each resolved address with a fresh socket.
+            auto socket = [&]() -> Socket{
+                for (auto address = addressInfo.get();; address = address->ai_next)
+                {
+                    Socket candidate{internetProtocol};
+                    try
+                    {
+                        candidate.connect(address->ai_addr, static_cast<socklen_t>(address->ai_addrlen),
+                                          (timeout.count() >= 0) ? getRemainingMilliseconds(stopTime) : -1);
+                        return candidate;
+                    }
+                    catch (const std::system_error&)
+                    {
+                        if (!address->ai_next)
+                            throw;
+
+                        if (timeout.count() >= 0 && std::chrono::steady_clock::now() >= stopTime)
+                            throw ResponseError{"Request timed out"};
+                    }
+                }
+            }();
 
             auto remaining = requestData.size();
             auto sendData = requestData.data();
