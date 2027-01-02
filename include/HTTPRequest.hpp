@@ -445,7 +445,7 @@ namespace http
                 {
                     if (WSAGetLastError() == WSAEWOULDBLOCK)
                     {
-                        select(SelectType::write, timeout);
+                        select(SelectType::connect, timeout);
 
                         char socketErrorPointer[sizeof(int)];
                         socklen_t optionLength = sizeof(socketErrorPointer);
@@ -470,7 +470,7 @@ namespace http
                 {
                     if (errno == EINPROGRESS)
                     {
-                        select(SelectType::write, timeout);
+                        select(SelectType::connect, timeout);
 
                         int socketError;
                         socklen_t optionLength = sizeof(socketError);
@@ -544,31 +544,36 @@ namespace http
             enum class SelectType
             {
                 read,
-                write
+                write,
+                connect
             };
 
             void select(const SelectType type, const std::int64_t timeout)
             {
 #if defined(_WIN32) || defined(__CYGWIN__)
-                fd_set descriptorSet;
-                FD_ZERO(&descriptorSet);
-                FD_SET(endpoint, &descriptorSet);
                 TIMEVAL selectTimeout{
                     static_cast<LONG>(timeout / 1000),
                     static_cast<LONG>((timeout % 1000) * 1000)
                 };
-                auto count = ::select(0,
-                                      (type == SelectType::read) ? &descriptorSet : nullptr,
-                                      (type == SelectType::write) ? &descriptorSet : nullptr,
-                                      nullptr,
-                                      (timeout >= 0) ? &selectTimeout : nullptr);
+                int count;
+                do
+                {
+                    fd_set descriptorSet;
+                    FD_ZERO(&descriptorSet);
+                    FD_SET(endpoint, &descriptorSet);
 
-                while (count == SOCKET_ERROR && WSAGetLastError() == WSAEINTR)
+                    // Winsock reports failed nonblocking connections in exceptfds.
+                    fd_set exceptionSet;
+                    FD_ZERO(&exceptionSet);
+                    FD_SET(endpoint, &exceptionSet);
+
                     count = ::select(0,
                                      (type == SelectType::read) ? &descriptorSet : nullptr,
-                                     (type == SelectType::write) ? &descriptorSet : nullptr,
-                                     nullptr,
+                                     (type != SelectType::read) ? &descriptorSet : nullptr,
+                                     (type == SelectType::connect) ? &exceptionSet : nullptr,
                                      (timeout >= 0) ? &selectTimeout : nullptr);
+                }
+                while (count == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
 
                 if (count == SOCKET_ERROR)
                     throw std::system_error{WSAGetLastError(), winsock::errorCategory, "Failed to select socket"};
