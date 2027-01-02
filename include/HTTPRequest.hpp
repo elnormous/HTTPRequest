@@ -751,6 +751,7 @@ namespace http
             for (; i != end && (isAlphaChar(*i) || isDigitChar(*i) || *i == '+' || *i == '-' || *i == '.'); ++i)
                 result.scheme.push_back(*i);
 
+            result.scheme = toLower(result.scheme);
             if (i == end || *i++ != ':')
                 throw RequestError{"Invalid scheme"};
             if (i == end || *i++ != '/')
